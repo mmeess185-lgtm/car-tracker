@@ -6,6 +6,7 @@ import urllib.error
 import base64
 import hashlib
 import hmac
+import secrets
 import time
 from email.message import EmailMessage
 from datetime import datetime, date, timedelta
@@ -22,6 +23,9 @@ cars = db["cars"]
 plates = db["plates"]
 fines = db["fines"]
 photos = db["fine_photos"]
+users = db["car_users"]
+sessions = db["car_sessions"]
+audit = db["car_audit"]
 
 MAX_PHOTO_BYTES = 2_000_000
 PHOTO_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
@@ -29,8 +33,10 @@ PHOTO_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
 FINE_FIELDS = ["date", "car", "plate", "violation_no", "driver", "amount"]
 
 
-def clean_fine(doc):
+def clean_fine(doc, show_by=False):
     out = {f: str(doc.get(f, "")) for f in FINE_FIELDS}
+    if show_by:
+        out["last"] = doc.get("last") or {}
     out["id"] = str(doc["_id"])
     out["photos"] = photos.count_documents({"fine_id": out["id"]})
     return out
@@ -78,6 +84,93 @@ def is_owner(cookie_header):
     return False
 
 
+def check_owner_password(given):
+    """Return None when correct, else (http code, error). Shared by login and edit unlock."""
+    if not OWNER_PASSWORD:
+        return 503, "not configured"
+    if time.time() < _owner_fail["until"]:
+        return 429, "locked"
+    if not hmac.compare_digest(str(given).encode("utf-8"), OWNER_PASSWORD.encode("utf-8")):
+        _owner_fail["n"] += 1
+        if _owner_fail["n"] >= OWNER_MAX_FAILS:
+            _owner_fail["n"] = 0
+            _owner_fail["until"] = time.time() + OWNER_LOCK_SECONDS
+        return 401, "wrong password"
+    _owner_fail["n"] = 0
+    return None
+
+
+# ---------- users, edit unlock and activity log ----------
+# Users are managed by the owner. Sessions are random tokens (only their hash is
+# stored), never signed with OWNER_PASSWORD, so a user's cookie reveals nothing about it.
+USER_COOKIE = "ct_user"
+USER_SECONDS = 7 * 86400
+EDIT_COOKIE = "ct_edit"
+EDIT_SECONDS = 30 * 60      # time allowed to finish one edit after the password
+MIN_USER_PASSWORD = 6
+OWNER_ACTOR = "@owner"      # user names may not start with "@"
+_user_fail = {}
+
+
+def user_key(name):
+    return " ".join(str(name).split()).casefold()
+
+
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), 200_000)
+    return salt, digest.hex()
+
+
+def cookie_value(cookie_header, name):
+    for part in (cookie_header or "").split(";"):
+        key, _, val = part.strip().partition("=")
+        if key == name:
+            return val
+    return ""
+
+
+def set_cookie(name, value, seconds):
+    return ("Set-Cookie", "%s=%s; Path=/; Max-Age=%d; HttpOnly; Secure; SameSite=Strict"
+            % (name, value, seconds))
+
+
+def _token_id(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def new_session(kind, seconds, user_id=""):
+    sessions.delete_many({"exp": {"$lt": time.time()}})
+    token = secrets.token_urlsafe(32)
+    sessions.insert_one({"_id": _token_id(token), "kind": kind, "user": user_id,
+                         "exp": time.time() + seconds})
+    return token
+
+
+def find_session(kind, token):
+    if not token:
+        return None
+    return sessions.find_one({"_id": _token_id(token), "kind": kind,
+                              "exp": {"$gt": time.time()}})
+
+
+def car_label(doc):
+    return ("%s %s — %s" % (doc.get("make", ""), doc.get("model", ""), doc.get("plate", ""))).strip()
+
+
+def fine_label(doc):
+    return " — ".join(x for x in (str(doc.get(f, "")) for f in ("violation_no", "car", "plate")) if x)
+
+
+def diff(old, new, fields):
+    return [[f, str(old.get(f, "") or ""), str(new.get(f, "") or "")] for f in fields
+            if str(old.get(f, "") or "") != str(new.get(f, "") or "")]
+
+
+def clean_audit(doc):
+    return {k: doc.get(k, "") for k in ("at", "by", "action", "label", "doc", "changes")}
+
+
 def clean_sale(body):
     out = {f: str(body.get(f, "")).strip()[:300] for f in SALE_FIELDS}
     try:
@@ -102,12 +195,16 @@ def is_sold_id(car_id):
     return bool(doc) and doc.get("status") == "sold"
 
 
-def clean(doc):
+def clean(doc, show_by=False):
     out = {f: doc.get(f, "") for f in FIELDS}
     if out["status"] not in ("active", "stored"):
         out["status"] = "active"
     rens = doc.get("renewals") or []
     rens = sorted(rens, key=lambda r: str(r.get("done", "")), reverse=True)
+    if show_by:
+        out["last"] = doc.get("last") or {}
+    else:
+        rens = [{k: v for k, v in x.items() if k != "by"} for x in rens]
     out["renewals"] = rens
     out["id"] = str(doc["_id"])
     return out
@@ -358,7 +455,12 @@ justify-content:center;z-index:40;padding:20px}
     <button onclick="openFine()" class="primary" id="bAddFine"></button>
     <button onclick="printFines()" id="bPrintFines"></button>
   </span>
+  <span id="adminBtns" style="display:none">
+    <button onclick="openUsers()" id="bUsers"></button>
+    <button onclick="openLog()" id="bLog"></button>
+  </span>
   <button onclick="switchView()" id="bView"></button>
+  <button onclick="userBtn()" id="bUser"></button>
   <button onclick="toggleLang()" id="bLang"></button>
 </header>
 
@@ -403,7 +505,7 @@ justify-content:center;z-index:40;padding:20px}
   <div class="tbl"><table><thead><tr id="shead"></tr></thead><tbody id="sbody"></tbody></table></div>
 </div>
 
-<div class="modal" id="omodal">
+<div class="modal" id="omodal" style="z-index:30">
   <div class="box" style="max-width:380px">
     <h2 id="oTitle" style="margin:0 0 12px;font-size:18px"></h2>
     <div class="fld"><label id="oLbl"></label>
@@ -412,6 +514,49 @@ justify-content:center;z-index:40;padding:20px}
     <div style="display:flex;gap:8px;justify-content:flex-end">
       <button onclick="closeLogin()" id="oCancel"></button>
       <button onclick="doLogin()" class="primary" id="oLogin"></button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="umodal" style="z-index:30">
+  <div class="box" style="max-width:380px">
+    <h2 id="uTitle" style="margin:0 0 6px;font-size:18px"></h2>
+    <p id="uHint" class="sechead"></p>
+    <div class="fld"><label id="uNameLbl" for="uName"></label>
+      <input id="uName" type="text" autocomplete="username"></div>
+    <div class="fld" style="margin-top:10px"><label id="uPwLbl" for="uPw"></label>
+      <input id="uPw" type="password" autocomplete="current-password"></div>
+    <p id="uMsg" style="color:var(--bad);font-size:13px;min-height:18px;margin:8px 0"></p>
+    <div style="display:flex;gap:8px;justify-content:flex-end">
+      <button onclick="closeUser(false)" id="uCancel"></button>
+      <button onclick="doUserLogin()" class="primary" id="uLogin"></button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="amodal">
+  <div class="box" style="max-width:480px">
+    <h2 id="aTitle" style="margin:0 0 12px;font-size:18px"></h2>
+    <div class="grid">
+      <div class="fld"><label id="aNameLbl" for="aName"></label><input id="aName" type="text" autocomplete="off"></div>
+      <div class="fld"><label id="aPwLbl" for="aPw"></label><input id="aPw" type="password" autocomplete="new-password"></div>
+    </div>
+    <button onclick="addUser()" class="primary" id="aAdd" style="margin-bottom:14px"></button>
+    <div id="aList"></div>
+    <div style="display:flex;justify-content:flex-end;margin-top:12px">
+      <button onclick="amodal.classList.remove('on')" id="aClose"></button>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="hmodal">
+  <div class="box" style="max-width:820px">
+    <h2 id="hTitle" style="margin:0 0 12px;font-size:18px"></h2>
+    <div class="tools"><input id="hq" oninput="drawLog()" style="flex:1;min-width:160px">
+      <select id="hwho" onchange="drawLog()"></select></div>
+    <div class="tbl" id="hList"></div>
+    <div style="display:flex;justify-content:flex-end;margin-top:12px">
+      <button onclick="hmodal.classList.remove('on')" id="hClose"></button>
     </div>
   </div>
 </div>
@@ -481,7 +626,22 @@ justify-content:center;z-index:40;padding:20px}
 
 <script>
 const T = {
- ar:{dir:"rtl",title:"نظام متابعة السيارات",add:"+ إضافة سيارة",lang:"English",
+ ar:{dir:"rtl",userLogin:"دخول المستخدم",userHint:"سجّل دخولك عشان ينحفظ اسمك مع أي تغيير",
+   userName:"اسم المستخدم",userPw:"كلمة المرور",wrongUser:"الاسم أو كلمة المرور غير صحيحة",
+   confirmOut:"تسجيل خروج؟",editTtl:"كلمة مرور التعديل",noOwnerPw:"أضف OWNER_PASSWORD في إعدادات Render أولاً",
+   lastCol:"آخر تغيير",history:"السجل",by:"بواسطة",when:"الوقت",what:"العملية",item:"العنصر",
+   details:"التفاصيل",ownerName:"المالك",noHist:"لا يوجد تغييرات مسجلة",activity:"سجل التغييرات",
+   allUsers:"كل المستخدمين",histSearch:"بحث في السجل...",users:"المستخدمين",addUser:"إضافة مستخدم",
+   noUsers:"لا يوجد مستخدمين، أضف أول مستخدم",newPw:"تغيير كلمة المرور",askPw:"كلمة المرور الجديدة للمستخدم",
+   disable:"إيقاف",enable:"تفعيل",disabled:"موقوف",dupUser:"اسم المستخدم موجود مسبقاً",
+   badUser:"اكتب اسم المستخدم (بدون @ في أوله)",shortPw:"كلمة المرور لازم تكون 6 خانات على الأقل",
+   act:{car_add:"إضافة سيارة",car_edit:"تعديل سيارة",car_delete:"حذف سيارة",
+     renew_add:"تسجيل تجديد",renew_delete:"حذف تجديد",fine_add:"إضافة مخالفة",
+     fine_edit:"تعديل مخالفة",fine_delete:"حذف مخالفة",photo_add:"إضافة صورة",photo_delete:"حذف صورة",
+     plate_add:"إضافة لوحة",plate_delete:"حذف لوحة",sale_add:"بيع سيارة",sale_edit:"تعديل بيع",
+     sale_restore:"إلغاء بيع",user_add:"إضافة مستخدم",user_password:"تغيير كلمة مرور",
+     user_on:"تفعيل مستخدم",user_off:"إيقاف مستخدم"},
+   title:"نظام متابعة السيارات",add:"+ إضافة سيارة",lang:"English",
    search:"بحث بالنوع أو اللوحة أو الرقم التسلسلي...",
    all:"كل السيارات",exp:"منتهية",soon:"تنتهي خلال 30 يوم",soon60:"تنتهي خلال 60 يوم",
    stored:"السيارات المخزنة",allOwners:"كل الملاك",
@@ -541,7 +701,22 @@ const T = {
    printSold:"طباعة المبيعات",repSold:"تقرير السيارات المباعة",needSale:"أدخل تاريخ البيع وسعر البيع",
    soldSearch:"بحث بالنوع أو اللوحة أو المشتري...",sellHint:"بعد البيع تختفي السيارة من السيارات النشطة وتظهر فقط في السيارات المباعة.",
    saveFail:"تعذّر الحفظ، حاول مرة أخرى"},
- en:{dir:"ltr",title:"Car Tracker",add:"+ Add Car",lang:"عربي",
+ en:{dir:"ltr",userLogin:"User login",userHint:"Log in so your name is saved with every change",
+   userName:"User name",userPw:"Password",wrongUser:"Wrong name or password",
+   confirmOut:"Log out?",editTtl:"Edit password",noOwnerPw:"Add OWNER_PASSWORD in Render settings first",
+   lastCol:"Last change",history:"History",by:"By",when:"Time",what:"Action",item:"Item",
+   details:"Details",ownerName:"Owner",noHist:"No changes recorded",activity:"Activity log",
+   allUsers:"All users",histSearch:"Search the log...",users:"Users",addUser:"Add user",
+   noUsers:"No users yet, add the first one",newPw:"Change password",askPw:"New password for",
+   disable:"Disable",enable:"Enable",disabled:"Disabled",dupUser:"This user name already exists",
+   badUser:"Enter a user name (not starting with @)",shortPw:"Password must be at least 6 characters",
+   act:{car_add:"Car added",car_edit:"Car edited",car_delete:"Car deleted",
+     renew_add:"Renewal logged",renew_delete:"Renewal deleted",fine_add:"Fine added",
+     fine_edit:"Fine edited",fine_delete:"Fine deleted",photo_add:"Photo added",photo_delete:"Photo deleted",
+     plate_add:"Plate added",plate_delete:"Plate deleted",sale_add:"Car sold",sale_edit:"Sale edited",
+     sale_restore:"Sale undone",user_add:"User added",user_password:"Password changed",
+     user_on:"User enabled",user_off:"User disabled"},
+   title:"Car Tracker",add:"+ Add Car",lang:"عربي",
    search:"Search by make, plate or serial...",
    all:"All cars",exp:"Expired",soon:"Expiring in 30 days",soon60:"Expiring in 60 days",
    stored:"Stored cars",allOwners:"All owners",
@@ -607,6 +782,7 @@ const FORMF=F.concat(["status"]);
 const DATES=["insurance_expiry","inspection_expiry","reg_expiry"];
 let lang=localStorage.getItem("lang")||"ar", data=[], editing=null, sortBy=null, sortDir=1;
 let focusDoc=null, renFor=null, lastRows=[], plates=[];
+let isOwner=false, ownerCfg=true, me="";
 let view="cars", fineList=[], editingFine=null, lastFines=[];
 const FCOLS=["date","car","plate","violation_no","driver","amount"];
 const FLBL={date:"fDate",car:"fCar",plate:"fPlate",violation_no:"fNo",
@@ -640,12 +816,15 @@ function paint(){
  bView.textContent=view==="cars"?t().fines:t().backCars;
  ttl.textContent=view==="cars"?t().title:view==="fines"?t().finesTtl:t().sold;
  bOwner.textContent=isOwner?"🔓 "+t().sold:"🔒";bOwner.title=t().sold;
+ bUser.textContent="👤 "+(me||t().userLogin);
+ adminBtns.style.display=isOwner?"contents":"none";
+ bUsers.textContent=t().users;bLog.textContent=t().activity;
  bPrintSold.textContent=t().printSold;bLogout.textContent=t().logout;
  soldTtl.textContent=t().sold;sq.placeholder=t().soldSearch;
  shead.innerHTML=SCOLS.map(f=>'<th>'+t().cols[f]+'</th>').join('')+'<th>'+t().saleDate+'</th><th>'+
    t().salePrice+'</th><th>'+t().buyer+'</th><th>'+t().note+'</th><th>'+t().cols.actions+'</th>';
  fhead.innerHTML=FCOLS.map(f=>'<th onclick="fsort(\''+f+'\')">'+t()[FLBL[f]]+
-   '</th>').join('')+'<th>'+t().photos+'</th><th>'+t().cols.actions+'</th>';
+   '</th>').join('')+'<th>'+t().photos+'</th>'+(seesBy()?'<th>'+t().lastCol+'</th>':'')+'<th>'+t().cols.actions+'</th>';
  q.placeholder=t().search;
  const fv=filt.value||'all';
  filt.innerHTML=['all','exp','soon','soon60','stored'].map(k=>
@@ -653,7 +832,7 @@ function paint(){
  filt.value=fv;
  owners();
  head.innerHTML=F.map(f=>'<th onclick="sort(\''+f+'\')">'+t().cols[f]+'</th>').join('')
-   +'<th>'+t().cols.actions+'</th>';
+   +(seesBy()?'<th>'+t().lastCol+'</th>':'')+'<th>'+t().cols.actions+'</th>';
  render();renderFines();renderSold();
 }
 
@@ -738,19 +917,21 @@ function render(){
  body.innerHTML=rows.length?rows.map(c=>'<tr>'+F.map(f=>
    '<td>'+(DATES.includes(f)?cell(c[f]):(c[f]||"—"))+
    (f==="make"&&c.status==="stored"?' <span class="pill n">'+t().storedNote+'</span>':'')+
-   '</td>').join('')+
+   '</td>').join('')+lastCell(c)+
    '<td><div class="row-actions">'+
+   (seesBy()?'<button onclick="openHist(\''+c.id+'\')">'+t().history+'</button>':'')+
    '<button onclick="openRen(\''+c.id+'\')">'+t().renew+'</button>'+
    (isOwner?'<button onclick="openSale(\''+c.id+'\',false)">'+t().sell+'</button>':'')+
    '<button onclick="printCar(\''+c.id+'\')">'+t().print1+'</button>'+
    '<button onclick="openForm(\''+c.id+'\')">'+t().edit+
    '</button><button class="danger" onclick="del(\''+c.id+'\')">'+t().del+
    '</button></div></td></tr>').join(''):
-   '<tr><td colspan="11" style="text-align:center;color:var(--mut);padding:26px">'+t().empty+'</td></tr>';
+   '<tr><td colspan="12" style="text-align:center;color:var(--mut);padding:26px">'+t().empty+'</td></tr>';
 }
 function sort(f){sortDir=sortBy===f?-sortDir:1;sortBy=f;render();}
 
-function openForm(id){
+async function openForm(id){
+ if(!(await needUser())||(id&&!(await needEdit())))return;
  editing=id||null;
  const c=id?data.find(x=>x.id===id):{};
  fTitle.textContent=id?t().editCar:t().newCar;
@@ -772,15 +953,16 @@ function renTable(c){
  if(!r.length)return '<p class="sechead">'+t().log+'</p><p style="color:var(--mut);font-size:13px">'+t().noLog+'</p>';
  let tot=0;r.forEach(x=>tot+=Number(x.amount)||0);
  return '<p class="sechead">'+t().log+'</p><table class="mini"><tr><th>'+t().doneDate+
-   '</th><th>'+t().docKind+'</th><th>'+t().newExp+'</th><th>'+t().amount+'</th><th>'+t().note+'</th><th></th></tr>'+
+   '</th><th>'+t().docKind+'</th><th>'+t().newExp+'</th><th>'+t().amount+'</th><th>'+t().note+'</th><th>'+t().by+'</th><th></th></tr>'+
    r.map((x,i)=>'<tr><td>'+(x.done||"—")+'</td><td>'+t()[x.kind]+'</td><td>'+(x.new_expiry||"—")+
-   '</td><td>'+money(x.amount)+'</td><td>'+(x.note||"—")+
+   '</td><td>'+money(x.amount)+'</td><td>'+(x.note||"—")+'</td><td>'+esc(who(x.by))+
    '</td><td><button class="danger" style="padding:3px 8px;font-size:12px" onclick="delRen(\''+c.id+'\','+i+')">'+
    t().delRen+'</button></td></tr>').join('')+
-   '<tr><td colspan="3"><b>'+t().totalSpent+'</b></td><td colspan="3"><b>'+money(tot)+' '+t().sar+'</b></td></tr></table>';
+   '<tr><td colspan="3"><b>'+t().totalSpent+'</b></td><td colspan="4"><b>'+money(tot)+' '+t().sar+'</b></td></tr></table>';
 }
 
-function openRen(id){
+async function openRen(id){
+ if(!(await needUser()))return;
  renFor=id;const c=data.find(x=>x.id===id);
  rTitle.textContent=t().renewTtl;
  rCar.textContent=(c.make||"")+" "+(c.model||"")+" — "+(c.plate||"");
@@ -800,13 +982,12 @@ function closeRen(){rmodal.classList.remove("on");renFor=null;}
 async function saveRen(){
  const p={kind:r_kind.value,done:r_done.value,new_expiry:r_exp.value,
    amount:r_amt.value,note:r_note.value.trim()};
- await fetch("/api/cars/"+renFor+"/renew",{method:"POST",
-   headers:{"Content-Type":"application/json"},body:JSON.stringify(p)});
+ if(!(await send("/api/cars/"+renFor+"/renew","POST",p)))return;
  closeRen();await load();
 }
 async function delRen(id,i){
  if(!confirm(t().confirmRen))return;
- await fetch("/api/cars/"+id+"/renew/"+i,{method:"DELETE"});
+ if(!(await send("/api/cars/"+id+"/renew/"+i,"DELETE")))return;
  await load();
  const c=data.find(x=>x.id===id);if(c&&modal.classList.contains("on"))renBox.innerHTML=renTable(c);
 }
@@ -814,12 +995,11 @@ async function delRen(id,i){
 function closeForm(){modal.classList.remove("on");}
 async function save(){
  const p={};FORMF.forEach(f=>p[f]=document.getElementById("i_"+f).value.trim());
- await fetch("/api/cars"+(editing?"/"+editing:""),{method:editing?"PUT":"POST",
-   headers:{"Content-Type":"application/json"},body:JSON.stringify(p)});
+ if(!(await send("/api/cars"+(editing?"/"+editing:""),editing?"PUT":"POST",p)))return;
  closeForm();load();
 }
 async function del(id){if(!confirm(t().confirm))return;
- await fetch("/api/cars/"+id,{method:"DELETE"});load();}
+ if(await send("/api/cars/"+id,"DELETE"))load();}
 function norm(s){return String(s||"").replace(/\s+/g," ").trim().toLowerCase();}
 
 async function loadPlates(){
@@ -845,15 +1025,15 @@ async function addPlate(){
  const v=wInput.value.trim();if(!v)return;
  const onCar=data.find(c=>norm(c.plate)===norm(v));
  if(onCar){alert(t().plateOnCar+": "+onCar.make+" "+onCar.model);return;}
- const r=await fetch("/api/plates",{method:"POST",
-   headers:{"Content-Type":"application/json"},body:JSON.stringify({plate:v})});
+ const r=await send("/api/plates","POST",{plate:v},[409]);
+ if(!r)return;
  if(r.status===409){alert(t().dupPlate);return;}
  wInput.value="";await loadPlates();drawWallet();render();
 }
 
 async function delPlate(id){
  if(!confirm(t().confirmPlate))return;
- await fetch("/api/plates/"+id,{method:"DELETE"});
+ if(!(await send("/api/plates/"+id,"DELETE")))return;
  await loadPlates();drawWallet();render();
 }
 
@@ -983,16 +1163,18 @@ function renderFines(){
    else v=x[f]||"—";
    return '<td>'+v+'</td>';}).join('')+
    '<td>'+(Number(x.photos)?'<button onclick="viewPhotos(\''+x.id+
-     '\')">📷 '+x.photos+'</button>':'<span style="color:var(--mut)">—</span>')+'</td>'+
+     '\')">📷 '+x.photos+'</button>':'<span style="color:var(--mut)">—</span>')+'</td>'+lastCell(x)+
    '<td><div class="row-actions">'+
+   (seesBy()?'<button onclick="openHist(\''+x.id+'\')">'+t().history+'</button>':'')+
    '<button onclick="openFine(\''+x.id+'\')">'+t().edit+'</button>'+
    '<button class="danger" onclick="delFine(\''+x.id+'\')">'+t().del+'</button>'+
    '</div></td></tr>').join(''):
-   '<tr><td colspan="8" style="text-align:center;color:var(--mut);padding:26px">'+
+   '<tr><td colspan="9" style="text-align:center;color:var(--mut);padding:26px">'+
    t().noFines+'</td></tr>';
 }
 
-function openFine(id){
+async function openFine(id){
+ if(!(await needUser())||(id&&!(await needEdit())))return;
  editingFine=id||null;
  const x=id?fineList.find(y=>y.id===id):{};
  fTitle2.textContent=id?t().editFine:t().newFine;
@@ -1039,9 +1221,8 @@ function closeFine(){fmodal.classList.remove("on");editingFine=null;
 async function saveFine(){
  const p={};FCOLS.forEach(f=>{const el=document.getElementById("n_"+f);
    if(el)p[f]=String(el.value||"").trim();});
- const r=await fetch("/api/fines"+(editingFine?"/"+editingFine:""),
-   {method:editingFine?"PUT":"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify(p)});
+ const r=await send("/api/fines"+(editingFine?"/"+editingFine:""),editingFine?"PUT":"POST",p);
+ if(!r)return;
  if(!editingFine&&pendingPhotos.length){
    let newId=null;
    try{newId=(await r.json()).id;}catch(e){}
@@ -1049,8 +1230,7 @@ async function saveFine(){
      const el=document.getElementById("pStatus");
      if(el)el.textContent=t().uploading;
      for(const ph of pendingPhotos){
-       await fetch("/api/fines/"+newId+"/photos",{method:"POST",
-         headers:{"Content-Type":"application/json"},body:JSON.stringify(ph)});
+       await send("/api/fines/"+newId+"/photos","POST",ph);
      }
    }
  }
@@ -1060,7 +1240,7 @@ async function saveFine(){
 
 async function delFine(id){
  if(!confirm(t().confirmFine))return;
- await fetch("/api/fines/"+id,{method:"DELETE"});
+ if(!(await send("/api/fines/"+id,"DELETE")))return;
  await loadFines();renderFines();
 }
 
@@ -1121,9 +1301,7 @@ async function addPhotos(input){
    let data;
    try{data=await shrink(f);}catch(e){alert(e);continue;}
    if(editingFine){
-     await fetch("/api/fines/"+editingFine+"/photos",{method:"POST",
-       headers:{"Content-Type":"application/json"},
-       body:JSON.stringify({data:data,name:f.name})});
+     await send("/api/fines/"+editingFine+"/photos","POST",{data:data,name:f.name});
    } else {
      pendingPhotos.push({data:data,name:f.name});
    }
@@ -1154,7 +1332,7 @@ function dropPending(i){pendingPhotos.splice(i,1);drawThumbs();}
 
 async function delPhoto(id){
  if(!confirm(t().confirmPhoto))return;
- await fetch("/api/photos/"+id,{method:"DELETE"});
+ if(!(await send("/api/photos/"+id,"DELETE")))return;
  if(editingFine)await loadPhotos(editingFine);
  drawThumbs();await loadFines();renderFines();
 }
@@ -1190,32 +1368,148 @@ async function load(){
  if(isOwner){await loadSold();renderSold();}}
 
 // ---------- sold cars (owner only; the server only sends them after owner login) ----------
-let isOwner=false, ownerCfg=true, soldList=[], saleFor=null, saleEdit=false, lastSold=[];
+let soldList=[], saleFor=null, saleEdit=false, lastSold=[];
 const SCOLS=["make","model","year","plate","color","serial","owner"];
 function esc(s){return String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 async function checkOwner(){
- try{const r=await (await fetch("/api/owner/me")).json();isOwner=!!r.owner;ownerCfg=!!r.configured;}
- catch(e){isOwner=false;}
- bOwner.textContent=isOwner?"🔓 "+t().sold:"🔒";bOwner.title=t().sold;
- render();
+ try{const r=await (await fetch("/api/owner/me")).json();isOwner=!!r.owner;ownerCfg=!!r.configured;me=r.user||"";}
+ catch(e){isOwner=false;me="";}
+ paint();
 }
 function ownerBtn(){if(isOwner)setView("sold");else openLogin();}
-function openLogin(){
- if(!ownerCfg){alert(t().notCfg);return;}
- oTitle.textContent=t().ownerLogin;oLbl.textContent=t().ownerPw;
+// one password dialog: opens the owner section, or (askDone set) unlocks a single edit
+let askDone=null;
+function openLogin(done){
+ if(!ownerCfg){alert(done?t().noOwnerPw:t().notCfg);if(done)done(false);return;}
+ askDone=done||null;
+ oTitle.textContent=done?t().editTtl:t().ownerLogin;oLbl.textContent=t().ownerPw;
  oLogin.textContent=t().login;oCancel.textContent=t().cancel;
  oPw.value="";oMsg.textContent="";omodal.classList.add("on");setTimeout(()=>oPw.focus(),50);
 }
-function closeLogin(){omodal.classList.remove("on");oPw.value="";}
+function closeLogin(ok){omodal.classList.remove("on");oPw.value="";
+ const d=askDone;askDone=null;if(d)d(ok===true);}
 async function doLogin(){
- const r=await fetch("/api/owner/login",{method:"POST",headers:{"Content-Type":"application/json"},
-   body:JSON.stringify({password:oPw.value})});
- if(r.ok){closeLogin();await checkOwner();setView("sold");return;}
+ const forEdit=!!askDone;
+ const r=await post(forEdit?"/api/edit/unlock":"/api/owner/login",{password:oPw.value});
+ if(r.ok){closeLogin(true);if(!forEdit){await checkOwner();await load();setView("sold");}return;}
  oMsg.textContent=r.status===429?t().locked:r.status===503?t().notCfg:t().wrongPw;
+}
+function needEdit(){return isOwner?Promise.resolve(true):new Promise(res=>openLogin(res));}
+
+// ---------- users ----------
+function post(url,body,method){return fetch(url,{method:method||"POST",
+ headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});}
+function seesBy(){return !!me||isOwner;}
+function who(n){return !n?"—":n==="@owner"?t().ownerName:n;}
+function when(s){if(!s)return "—";const d=new Date(s+"Z");const p=n=>String(n).padStart(2,"0");
+ return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes());}
+function actName(x){return (t().act[x.action]||x.action)+(x.doc?" ("+(t()[x.doc]||x.doc)+")":"");}
+function lastCell(x){
+ if(!seesBy())return "";
+ const l=x.last||{};
+ return '<td>'+(l.by?'<b>'+esc(who(l.by))+'</b><br><span style="color:var(--mut);font-size:12px">'+
+   esc(actName(l))+'<br><bdi>'+when(l.at)+'</bdi></span>':"—")+'</td>';
+}
+let userDone=null;
+function askUser(done){
+ userDone=done||null;
+ uTitle.textContent=t().userLogin;uHint.textContent=t().userHint;uNameLbl.textContent=t().userName;
+ uPwLbl.textContent=t().userPw;uCancel.textContent=t().cancel;uLogin.textContent=t().login;
+ uPw.value="";uMsg.textContent="";umodal.classList.add("on");setTimeout(()=>uName.focus(),50);
+}
+function closeUser(ok){umodal.classList.remove("on");uPw.value="";
+ const d=userDone;userDone=null;if(d)d(ok);}
+function needUser(){return seesBy()?Promise.resolve(true):new Promise(res=>askUser(res));}
+async function doUserLogin(){
+ const r=await post("/api/user/login",{name:uName.value,password:uPw.value});
+ if(!r.ok){uMsg.textContent=r.status===429?t().locked:t().wrongUser;return;}
+ await checkOwner();await load();closeUser(true);
+}
+async function userBtn(){
+ if(!me){askUser();return;}
+ if(!confirm(me+" — "+t().confirmOut))return;
+ await post("/api/user/logout",{});await checkOwner();await load();
+}
+// every change goes through here: asks for the missing login or password, then retries
+async function send(url,method,body,pass){
+ for(;;){
+  let r;
+  try{r=await fetch(url,{method:method,headers:{"Content-Type":"application/json"},
+    body:body?JSON.stringify(body):undefined});}
+  catch(e){alert(t().saveFail);return null;}
+  if(r.ok||(pass||[]).includes(r.status))return r;
+  let err="";try{err=(await r.json()).error;}catch(e){}
+  if(r.status===401&&err==="user login required"){
+    if(await new Promise(res=>askUser(res)))continue;return null;}
+  if(r.status===401&&err==="edit password required"){
+    if(await new Promise(res=>openLogin(res)))continue;return null;}
+  alert(t().saveFail);return null;
+ }
+}
+let userList=[];
+async function openUsers(){
+ aTitle.textContent=t().users;aNameLbl.textContent=t().userName;aPwLbl.textContent=t().userPw;
+ aAdd.textContent=t().addUser;aClose.textContent=t().close;aName.value=aPw.value="";
+ await loadUsers();amodal.classList.add("on");
+}
+async function loadUsers(){
+ const r=await fetch("/api/users");
+ if(!r.ok){amodal.classList.remove("on");await checkOwner();return;}
+ userList=await r.json();
+ aList.innerHTML=userList.length?'<table class="mini">'+userList.map((u,i)=>'<tr><td style="font-size:14px">'+esc(u.name)+
+  (u.active?'':' <span class="pill n">'+t().disabled+'</span>')+'</td><td><div class="row-actions" style="justify-content:flex-end">'+
+  '<button onclick="setPw('+i+')">'+t().newPw+'</button><button class="'+(u.active?'danger':'')+'" onclick="toggleUser('+i+')">'+
+  (u.active?t().disable:t().enable)+'</button></div></td></tr>').join('')+'</table>':'<p class="sechead">'+t().noUsers+'</p>';
+}
+async function saveUser(body,method){
+ const r=await post("/api/users",body,method);
+ if(!r.ok){let e="";try{e=(await r.json()).error;}catch(x){}
+   alert(e==="duplicate"?t().dupUser:e==="short password"?t().shortPw:e==="bad name"?t().badUser:t().saveFail);return false;}
+ await loadUsers();return true;
+}
+async function addUser(){if(await saveUser({name:aName.value,password:aPw.value},"POST"))aName.value=aPw.value="";}
+function setPw(i){const p=prompt(t().askPw+" "+userList[i].name);
+ if(p!==null)saveUser({name:userList[i].name,password:p},"PUT");}
+function toggleUser(i){saveUser({name:userList[i].name,active:!userList[i].active},"PUT");}
+
+// ---------- activity log ----------
+let logRows=[];
+function openLog(){return showLog("/api/audit",t().activity);}
+function openHist(id){const c=data.concat(fineList).find(x=>x.id===id)||{};
+ return showLog("/api/audit/"+id,t().history+": "+(c.make?c.make+" "+c.model+" — "+c.plate:
+   [c.violation_no,c.car,c.plate].filter(Boolean).join(" — ")));}
+async function showLog(url,title){
+ const r=await fetch(url);
+ if(!r.ok){await checkOwner();alert(t().saveFail);return;}
+ logRows=await r.json();
+ hTitle.textContent=title;hClose.textContent=t().close;hq.placeholder=t().histSearch;hq.value="";
+ hwho.innerHTML='<option value="">'+t().allUsers+'</option>'+[...new Set(logRows.map(x=>x.by))]
+   .map(n=>'<option value="'+esc(n)+'">'+esc(who(n))+'</option>').join('');
+ drawLog();hmodal.classList.add("on");
+}
+function fieldName(f,action){
+ if(action.startsWith("fine"))return t()[FLBL[f]];
+ return {done:t().doneDate,new_expiry:t().newExp,amount:t().amount,note:t().note,date:t().saleDate,
+   price:t().salePrice,buyer:t().buyer}[f]||t().cols[f]||f;
+}
+function changeText(x){return (x.changes||[]).map(c=>{
+ // isolate each value so dates keep their order inside Arabic text
+ const v=y=>!y?"":c[0]==="status"?(y==="stored"?t().storedOne:t().active):
+   "\u2068"+(["amount","price"].includes(c[0])?money(num(y)):y)+"\u2069";
+ const a=v(c[1]),b=v(c[2]);
+ return fieldName(c[0],x.action)+": "+(a&&b?(t().dir==="rtl"?a+" ← "+b:a+" → "+b):x.action.endsWith("_edit")?(a||"—")+(t().dir==="rtl"?" ← ":" → ")+(b||"—"):a||b);});}
+function drawLog(){
+ const term=hq.value.trim().toLowerCase(),w=hwho.value;
+ const rows=logRows.filter(x=>(!w||x.by===w)&&(!term||
+   [who(x.by),actName(x),x.label].concat(changeText(x)).join(" ").toLowerCase().includes(term)));
+ hList.innerHTML=rows.length?'<table class="mini"><tr>'+[t().when,t().by,t().what,t().item,t().details]
+   .map(h=>'<th>'+h+'</th>').join('')+'</tr>'+rows.map(x=>'<tr><td><bdi>'+when(x.at)+'</bdi></td><td><b>'+esc(who(x.by))+
+   '</b></td><td>'+esc(actName(x))+'</td><td>'+esc(x.label||"—")+'</td><td style="white-space:normal;min-width:200px">'+
+   (changeText(x).map(esc).join('<br>')||"—")+'</td></tr>').join('')+'</table>':'<p class="sechead">'+t().noHist+'</p>';
 }
 async function doLogout(){
  await fetch("/api/owner/logout",{method:"POST"});
- isOwner=false;soldList=[];setView("cars");await checkOwner();
+ isOwner=false;soldList=[];setView("cars");await checkOwner();await load();
 }
 async function loadSold(){
  if(!isOwner){soldList=[];return;}
@@ -1308,6 +1602,10 @@ wmodal.addEventListener("click",e=>{if(e.target===wmodal)closeWallet();});
 fmodal.addEventListener("click",e=>{if(e.target===fmodal)closeFine();});
 omodal.addEventListener("click",e=>{if(e.target===omodal)closeLogin();});
 smodal.addEventListener("click",e=>{if(e.target===smodal)closeSale();});
+umodal.addEventListener("click",e=>{if(e.target===umodal)closeUser(false);});
+amodal.addEventListener("click",e=>{if(e.target===amodal)amodal.classList.remove("on");});
+hmodal.addEventListener("click",e=>{if(e.target===hmodal)hmodal.classList.remove("on");});
+uPw.addEventListener("keydown",e=>{if(e.key==="Enter")doUserLogin();});
 oPw.addEventListener("keydown",e=>{if(e.key==="Enter")doLogin();});
 wInput.addEventListener("keydown",e=>{if(e.key==="Enter")addPlate();});
 paint();load();checkOwner();
@@ -1355,27 +1653,135 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     def _owner_login(self):
-        if not OWNER_PASSWORD:
-            self._send(503, json.dumps({"error": "not configured"}))
+        err = check_owner_password(self._body().get("password", ""))
+        if err:
+            self._send(err[0], json.dumps({"error": err[1]}))
             return
-        if time.time() < _owner_fail["until"]:
+        self._send(200, json.dumps({"ok": True}),
+                   headers=[set_cookie(OWNER_COOKIE, owner_token(), OWNER_SECONDS)])
+
+    def _cookie(self, name):
+        return cookie_value(self.headers.get("Cookie"), name)
+
+    def _user(self):
+        ses = find_session("user", self._cookie(USER_COOKIE))
+        doc = users.find_one({"_id": ses["user"], "active": True}) if ses else None
+        return doc["name"] if doc else ""
+
+    def _actor(self):
+        """Who is making this request: a user name, the owner, or "" when unknown."""
+        return self._user() or (OWNER_ACTOR if self._owner() else "")
+
+    def _refuse(self, error):
+        # read what was sent first, or the browser may see a dropped connection
+        left = min(int(self.headers.get("Content-Length", 0) or 0), 4_000_000)
+        while left > 0:
+            chunk = self.rfile.read(min(left, 65536))
+            if not chunk:
+                break
+            left -= len(chunk)
+        self._send(401, json.dumps({"error": error}))
+
+    def _need_actor(self):
+        self.actor = self._actor()
+        if self.actor:
+            return True
+        self._refuse("user login required")
+        return False
+
+    def _need_edit(self):
+        if self._owner() or find_session("edit", self._cookie(EDIT_COOKIE)):
+            return True
+        self._refuse("edit password required")
+        return False
+
+    def _end_edit(self):
+        """The unlock covers one saved edit; drop it afterwards."""
+        token = self._cookie(EDIT_COOKIE)
+        if not token:
+            return []
+        sessions.delete_one({"_id": _token_id(token)})
+        return [set_cookie(EDIT_COOKIE, "", 0)]
+
+    def _log(self, action, ref="", label="", changes=(), doc="", owner_only=False, touch=None):
+        """Add to the activity log; touch = collection whose row shows the last change."""
+        now = datetime.utcnow().isoformat()
+        try:
+            audit.insert_one({"at": now, "by": self.actor, "action": action, "ref": str(ref),
+                              "label": label, "doc": doc, "changes": list(changes),
+                              "owner_only": owner_only})
+            if touch is not None:
+                touch.update_one({"_id": ObjectId(str(ref))},
+                                 {"$set": {"last": {"by": self.actor, "at": now,
+                                                    "action": action, "doc": doc}}})
+        except Exception as e:
+            print("[audit] could not log", action, repr(e), flush=True)
+
+    def _user_login(self):
+        body = self._body()
+        key = user_key(body.get("name", ""))
+        fail = _user_fail.get(key, {"n": 0, "until": 0.0})
+        if time.time() < fail["until"]:
             self._send(429, json.dumps({"error": "locked"}))
             return
-        given = str(self._body().get("password", ""))
-        if not hmac.compare_digest(given.encode("utf-8"), OWNER_PASSWORD.encode("utf-8")):
-            _owner_fail["n"] += 1
-            if _owner_fail["n"] >= OWNER_MAX_FAILS:
-                _owner_fail["n"] = 0
-                _owner_fail["until"] = time.time() + OWNER_LOCK_SECONDS
-            self._send(401, json.dumps({"error": "wrong password"}))
+        doc = users.find_one({"_id": key, "active": True})
+        # hash even for unknown names so timing does not reveal who exists
+        _, digest = hash_password(str(body.get("password", "")), doc["salt"] if doc else None)
+        if not doc or not hmac.compare_digest(digest, doc["hash"]):
+            if doc:
+                fail["n"] += 1
+                if fail["n"] >= OWNER_MAX_FAILS:
+                    fail = {"n": 0, "until": time.time() + OWNER_LOCK_SECONDS}
+                _user_fail[key] = fail
+            self._send(401, json.dumps({"error": "wrong login"}))
             return
-        _owner_fail["n"] = 0
-        cookie = "%s=%s; Path=/; Max-Age=%d; HttpOnly; Secure; SameSite=Strict" % (
-            OWNER_COOKIE, owner_token(), OWNER_SECONDS)
-        self._send(200, json.dumps({"ok": True}), headers=[("Set-Cookie", cookie)])
+        _user_fail.pop(key, None)
+        self._send(200, json.dumps({"ok": True}), headers=[
+            set_cookie(USER_COOKIE, new_session("user", USER_SECONDS, key), USER_SECONDS)])
+
+    def _save_user(self, adding):
+        """Owner only: add a user, or change a user's password / active state."""
+        body = self._body()
+        name = " ".join(str(body.get("name", "")).split())
+        key = user_key(name)
+        password = str(body.get("password", ""))
+        if not name or name.startswith("@") or len(name) > 60:
+            self._send(400, json.dumps({"error": "bad name"}))
+            return
+        if (adding or "password" in body) and len(password) < MIN_USER_PASSWORD:
+            self._send(400, json.dumps({"error": "short password"}))
+            return
+        old = users.find_one({"_id": key})
+        if adding:
+            if old:
+                self._send(409, json.dumps({"error": "duplicate"}))
+                return
+            salt, digest = hash_password(password)
+            users.insert_one({"_id": key, "name": name, "salt": salt, "hash": digest,
+                              "active": True, "created": datetime.utcnow().isoformat()})
+            action = "user_add"
+        elif not old:
+            self._send(404, json.dumps({"error": "not found"}))
+            return
+        elif "password" in body:
+            salt, digest = hash_password(password)
+            users.update_one({"_id": key}, {"$set": {"salt": salt, "hash": digest}})
+            sessions.delete_many({"user": key})
+            _user_fail.pop(key, None)
+            action = "user_password"
+        else:
+            active = bool(body.get("active"))
+            users.update_one({"_id": key}, {"$set": {"active": active}})
+            if not active:
+                sessions.delete_many({"user": key})
+            action = "user_on" if active else "user_off"
+        self.actor = OWNER_ACTOR
+        self._log(action, label=old["name"] if old else name, owner_only=True)
+        self._send(200, json.dumps({"ok": True}))
 
     def do_GET(self):
         path = urlparse(self.path).path
+        no_store = [("Cache-Control", "no-store")]
         if path in ("/api/send-digest", "/cron/daily"):
             try:
                 res = send_digest()
@@ -1383,7 +1789,8 @@ class Handler(BaseHTTPRequestHandler):
                 res = {"sent": False, "reason": str(e)}
             self._send(200, json.dumps(res, ensure_ascii=False))
         elif path == "/api/fines":
-            docs = [clean_fine(d) for d in fines.find()]
+            show = bool(self._actor())
+            docs = [clean_fine(d, show) for d in fines.find()]
             docs.sort(key=lambda x: x["date"], reverse=True)
             self._send(200, json.dumps(docs, ensure_ascii=False))
         elif path.startswith("/api/fines/") and path.endswith("/photos"):
@@ -1411,8 +1818,8 @@ class Handler(BaseHTTPRequestHandler):
             docs.sort(key=lambda x: x["plate"])
             self._send(200, json.dumps(docs, ensure_ascii=False))
         elif path == "/api/owner/me":
-            self._send(200, json.dumps({"owner": self._owner(),
-                                        "configured": bool(OWNER_PASSWORD)}),
+            self._send(200, json.dumps({"owner": self._owner(), "user": self._user(),
+                                        "configured": bool(OWNER_PASSWORD)}, ensure_ascii=False),
                        headers=[("Cache-Control", "no-store")])
         elif path == "/api/sold":
             if not self._need_owner():
@@ -1422,8 +1829,32 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, json.dumps(docs, ensure_ascii=False),
                        headers=[("Cache-Control", "no-store")])
         elif path == "/api/cars":
-            docs = [clean(d) for d in cars.find({"status": {"$ne": "sold"}})]
-            self._send(200, json.dumps(docs, ensure_ascii=False))
+            show = bool(self._actor())
+            docs = [clean(d, show) for d in cars.find({"status": {"$ne": "sold"}})]
+            self._send(200, json.dumps(docs, ensure_ascii=False), headers=no_store)
+        elif path == "/api/users":
+            if not self._need_owner():
+                return
+            docs = [{"name": d["name"], "active": bool(d.get("active"))} for d in users.find()]
+            docs.sort(key=lambda x: x["name"])
+            self._send(200, json.dumps(docs, ensure_ascii=False), headers=no_store)
+        elif path == "/api/audit":
+            if not self._need_owner():
+                return
+            docs = [clean_audit(d) for d in audit.find().sort("at", -1).limit(500)]
+            self._send(200, json.dumps(docs, ensure_ascii=False), headers=no_store)
+        elif path.startswith("/api/audit/"):
+            ref = path.split("/")[3]
+            if not self._need_actor():
+                return
+            query = {"ref": ref}
+            if not self._owner():
+                if is_sold_id(ref):
+                    self._send(404, json.dumps({"error": "not found"}))
+                    return
+                query["owner_only"] = False
+            docs = [clean_audit(d) for d in audit.find(query).sort("at", -1).limit(500)]
+            self._send(200, json.dumps(docs, ensure_ascii=False), headers=no_store)
         elif path in ("/", "/index.html"):
             self._send(200, HTML, "text/html; charset=utf-8")
         else:
@@ -1438,6 +1869,28 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/owner/logout":
             cookie = "%s=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict" % OWNER_COOKIE
             self._send(200, json.dumps({"ok": True}), headers=[("Set-Cookie", cookie)])
+            return
+        if path == "/api/user/login":
+            self._user_login()
+            return
+        if path == "/api/user/logout":
+            sessions.delete_one({"_id": _token_id(self._cookie(USER_COOKIE))})
+            self._send(200, json.dumps({"ok": True}), headers=[set_cookie(USER_COOKIE, "", 0)])
+            return
+        # everything below changes data, so we must know who is doing it
+        if not self._need_actor():
+            return
+        if path == "/api/edit/unlock":
+            err = check_owner_password(self._body().get("password", ""))
+            if err:
+                self._send(err[0], json.dumps({"error": err[1]}))
+                return
+            self._send(200, json.dumps({"ok": True}), headers=[
+                set_cookie(EDIT_COOKIE, new_session("edit", EDIT_SECONDS), EDIT_SECONDS)])
+            return
+        if path == "/api/users":
+            if self._need_owner():
+                self._save_user(adding=True)
             return
         # /api/cars/<id>/sell  (owner only)
         if len(parts) == 4 and parts[1] == "cars" and parts[3] == "sell":
@@ -1455,6 +1908,8 @@ class Handler(BaseHTTPRequestHandler):
             cars.update_one({"_id": doc["_id"]},
                             {"$set": {"status": "sold", "sale": sale,
                                       "status_before_sale": doc.get("status") or "active"}})
+            self._log("sale_add", doc["_id"], car_label(doc), diff({}, sale, SALE_FIELDS),
+                      owner_only=True)
             self._send(200, json.dumps({"ok": True}))
             return
         # /api/sold/<id>/restore  (owner only) - undo a sale by mistake
@@ -1469,6 +1924,7 @@ class Handler(BaseHTTPRequestHandler):
             cars.update_one({"_id": doc["_id"]},
                             {"$set": {"status": back},
                              "$unset": {"sale": "", "status_before_sale": ""}})
+            self._log("sale_restore", doc["_id"], car_label(doc), owner_only=True)
             self._send(200, json.dumps({"ok": True}))
             return
         if len(parts) >= 3 and parts[1] == "cars" and is_sold_id(parts[2]):
@@ -1486,7 +1942,12 @@ class Handler(BaseHTTPRequestHandler):
                 amount = float(str(body.get("amount", "")).strip() or 0)
             except ValueError:
                 amount = 0.0
+            car = cars.find_one({"_id": ObjectId(parts[2])})
+            if not car:
+                self._send(404, json.dumps({"error": "not found"}))
+                return
             entry = {
+                "by": self.actor,
                 "kind": kind,
                 "done": str(body.get("done", "")).strip(),
                 "new_expiry": str(body.get("new_expiry", "")).strip(),
@@ -1497,7 +1958,9 @@ class Handler(BaseHTTPRequestHandler):
             upd = {"$push": {"renewals": entry}}
             if entry["new_expiry"]:
                 upd["$set"] = {DOC_FIELD[kind]: entry["new_expiry"]}
-            cars.update_one({"_id": ObjectId(parts[2])}, upd)
+            cars.update_one({"_id": car["_id"]}, upd)
+            self._log("renew_add", car["_id"], car_label(car),
+                      diff({}, entry, ("done", "new_expiry", "amount", "note")), kind, touch=cars)
             self._send(201, json.dumps({"ok": True}, ensure_ascii=False))
             return
         if len(parts) == 4 and parts[1] == "fines" and parts[3] == "photos":
@@ -1520,6 +1983,10 @@ class Handler(BaseHTTPRequestHandler):
             if not raw or len(raw) > MAX_PHOTO_BYTES:
                 self._send(413, json.dumps({"error": "image too large"}))
                 return
+            fine = fines.find_one({"_id": ObjectId(parts[2])})
+            if not fine:
+                self._send(404, json.dumps({"error": "not found"}))
+                return
             photos.insert_one({
                 "fine_id": parts[2],
                 "name": str(body.get("name", ""))[:120],
@@ -1528,6 +1995,7 @@ class Handler(BaseHTTPRequestHandler):
                 "size": len(raw),
                 "created": datetime.utcnow().isoformat(),
             })
+            self._log("photo_add", parts[2], fine_label(fine))
             self._send(201, json.dumps({"ok": True}))
             return
         if urlparse(self.path).path == "/api/fines":
@@ -1536,6 +2004,8 @@ class Handler(BaseHTTPRequestHandler):
             doc = {f: str(body.get(f, "")).strip() for f in FINE_FIELDS}
             doc["created"] = datetime.utcnow().isoformat()
             res = fines.insert_one(doc)
+            self._log("fine_add", res.inserted_id, fine_label(doc),
+                      diff({}, doc, FINE_FIELDS), touch=fines)
             self._send(201, json.dumps({"ok": True, "id": str(res.inserted_id)}))
             return
         if urlparse(self.path).path == "/api/plates":
@@ -1548,19 +2018,27 @@ class Handler(BaseHTTPRequestHandler):
             if plates.find_one({"plate": p}):
                 self._send(409, json.dumps({"error": "duplicate"}))
                 return
-            plates.insert_one({"plate": p, "created": datetime.utcnow().isoformat()})
+            res = plates.insert_one({"plate": p, "created": datetime.utcnow().isoformat()})
+            self._log("plate_add", res.inserted_id, p)
             self._send(201, json.dumps({"ok": True}))
             return
         if urlparse(self.path).path == "/api/cars":
             doc = self._payload()
             doc["created"] = datetime.utcnow().isoformat()
-            cars.insert_one(doc)
+            res = cars.insert_one(doc)
+            self._log("car_add", res.inserted_id, car_label(doc), diff({}, doc, FIELDS), touch=cars)
             self._send(201, json.dumps({"ok": True}))
         else:
             self._send(404, json.dumps({"error": "not found"}))
 
     def do_PUT(self):
         parts = urlparse(self.path).path.strip("/").split("/")
+        if not self._need_actor():
+            return
+        if parts == ["api", "users"]:
+            if self._need_owner():
+                self._save_user(adding=False)
+            return
         # /api/sold/<id>  (owner only) - edit sale date / price / buyer / note
         if len(parts) == 3 and parts[1] == "sold":
             if not self._need_owner():
@@ -1575,30 +2053,53 @@ class Handler(BaseHTTPRequestHandler):
                 return
             sale["at"] = (old.get("sale") or {}).get("at") or datetime.utcnow().isoformat()
             cars.update_one({"_id": old["_id"]}, {"$set": {"sale": sale}})
+            self._log("sale_edit", old["_id"], car_label(old),
+                      diff(old.get("sale") or {}, sale, SALE_FIELDS), owner_only=True)
             self._send(200, json.dumps({"ok": True}))
             return
         if len(parts) >= 3 and parts[1] == "cars" and is_sold_id(parts[2]):
             self._send(404, json.dumps({"error": "not found"}))
+            return
+        if not self._need_edit():
             return
         if len(parts) == 3 and parts[1] == "fines":
             n = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
             doc = {f: str(body.get(f, "")).strip() for f in FINE_FIELDS}
-            fines.update_one({"_id": ObjectId(parts[2])}, {"$set": doc})
-            self._send(200, json.dumps({"ok": True}))
+            old = fines.find_one({"_id": ObjectId(parts[2])})
+            if not old:
+                self._send(404, json.dumps({"error": "not found"}))
+                return
+            fines.update_one({"_id": old["_id"]}, {"$set": doc})
+            changes = diff(old, doc, FINE_FIELDS)
+            if changes:
+                self._log("fine_edit", old["_id"], fine_label(doc), changes, touch=fines)
+            self._send(200, json.dumps({"ok": True}), headers=self._end_edit())
             return
         if len(parts) == 3 and parts[1] == "cars":
-            cars.update_one({"_id": ObjectId(parts[2])}, {"$set": self._payload()})
-            self._send(200, json.dumps({"ok": True}))
+            doc = self._payload()
+            old = cars.find_one({"_id": ObjectId(parts[2])})
+            if not old:
+                self._send(404, json.dumps({"error": "not found"}))
+                return
+            cars.update_one({"_id": old["_id"]}, {"$set": doc})
+            changes = diff(dict(old, status=old.get("status") or "active"), doc, FIELDS)
+            if changes:
+                self._log("car_edit", old["_id"], car_label(doc), changes, touch=cars)
+            self._send(200, json.dumps({"ok": True}), headers=self._end_edit())
         else:
             self._send(404, json.dumps({"error": "not found"}))
 
     def do_DELETE(self):
         parts = urlparse(self.path).path.strip("/").split("/")
+        if not self._need_actor():
+            return
         if len(parts) >= 3 and parts[1] == "cars" and is_sold_id(parts[2]):
             self._send(404, json.dumps({"error": "not found"}))
             return
         if len(parts) == 5 and parts[1] == "cars" and parts[3] == "renew":
+            if not self._need_edit():
+                return
             doc = cars.find_one({"_id": ObjectId(parts[2])})
             rens = (doc or {}).get("renewals") or []
             rens = sorted(rens, key=lambda r: str(r.get("done", "")), reverse=True)
@@ -1610,23 +2111,37 @@ class Handler(BaseHTTPRequestHandler):
                 return
             cars.update_one({"_id": ObjectId(parts[2])},
                             {"$pull": {"renewals": {"at": target.get("at")}}})
+            self._log("renew_delete", parts[2], car_label(doc),
+                      diff(target, {}, ("done", "new_expiry", "amount", "note")),
+                      str(target.get("kind", "")), touch=cars)
             self._send(200, json.dumps({"ok": True}))
             return
         if len(parts) == 3 and parts[1] == "photos":
-            photos.delete_one({"_id": ObjectId(parts[2])})
+            if not self._need_edit():
+                return
+            doc = photos.find_one_and_delete({"_id": ObjectId(parts[2])})
+            if doc:
+                fine = fines.find_one({"_id": ObjectId(doc["fine_id"])}) or {}
+                self._log("photo_delete", doc["fine_id"], fine_label(fine))
             self._send(200, json.dumps({"ok": True}))
             return
         if len(parts) == 3 and parts[1] == "fines":
-            fines.delete_one({"_id": ObjectId(parts[2])})
+            doc = fines.find_one_and_delete({"_id": ObjectId(parts[2])})
             photos.delete_many({"fine_id": parts[2]})
+            if doc:
+                self._log("fine_delete", parts[2], fine_label(doc), diff(doc, {}, FINE_FIELDS))
             self._send(200, json.dumps({"ok": True}))
             return
         if len(parts) == 3 and parts[1] == "plates":
-            plates.delete_one({"_id": ObjectId(parts[2])})
+            doc = plates.find_one_and_delete({"_id": ObjectId(parts[2])})
+            if doc:
+                self._log("plate_delete", parts[2], doc.get("plate", ""))
             self._send(200, json.dumps({"ok": True}))
             return
         if len(parts) == 3 and parts[1] == "cars":
-            cars.delete_one({"_id": ObjectId(parts[2])})
+            doc = cars.find_one_and_delete({"_id": ObjectId(parts[2])})
+            if doc:
+                self._log("car_delete", parts[2], car_label(doc), diff(doc, {}, FIELDS))
             self._send(200, json.dumps({"ok": True}))
         else:
             self._send(404, json.dumps({"error": "not found"}))
